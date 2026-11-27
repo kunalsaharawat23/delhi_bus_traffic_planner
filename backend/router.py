@@ -12,8 +12,10 @@ import hashlib
 import urllib.request as _urllib_request
 try:
     from .model import traffic_engine, haversine
+    from .raptor import RaptorRouter, format_clock_time as _raptor_fmt_clock, format_duration as _raptor_fmt_dur
 except ImportError:
     from model import traffic_engine, haversine
+    from raptor import RaptorRouter, format_clock_time as _raptor_fmt_clock, format_duration as _raptor_fmt_dur
 
 # ----------------------------------------------------------
 # OSRM Road-Following Path Helper
@@ -188,8 +190,9 @@ NETWORK_PATH = os.path.join(DATA_DIR, 'delhi_transit_network.json')
 # main router class
 class TransitRouter:
     def __init__(self):
-        # load network graph on start
+        # load network graph and initialize RAPTOR router once at startup
         self.load_network()
+        self.raptor = RaptorRouter(network_path=NETWORK_PATH, traffic_model=traffic_engine)
 
     def load_network(self):
         with open(NETWORK_PATH, 'r') as f:
@@ -265,12 +268,27 @@ class TransitRouter:
                 except ValueError:
                     pass
 
+            # landmark / POI match against curated Delhi amenities
+            for cat_items in traffic_engine.amenities.values():
+                for item in cat_items:
+                    if loc_lower in item.get("name", "").lower():
+                        return item["lat"], item["lng"], item["name"], None
+
         # default to CP if nothing matched
         cp = self.stops["connaught_place"]
         return cp["lat"], cp["lng"], cp["name"], "connaught_place"
 
-    def plan_journey(self, origin, destination, departure_time="now", preference="fastest", include_road_geometry=True):
-        # resolve stops and compute journey; OSRM road geometry is disk-cached in backend/osrm_cache/
+    def plan_journey(
+        self,
+        origin,
+        destination,
+        departure_time="now",
+        preference="fastest",
+        include_road_geometry=True,
+        max_transfers=3
+    ):
+        # Resolve stops/landmarks/lat-lng and run RAPTOR (up to K transfers, default K=3);
+        # final top options are snapped onto real Delhi roads via cached OSRM geometry.
         orig_lat, orig_lng, orig_name, orig_stop_id = self.resolve_location(origin)
         dest_lat, dest_lng, dest_name, dest_stop_id = self.resolve_location(destination)
 
@@ -290,55 +308,33 @@ class TransitRouter:
 
         departure_clock = format_clock_time(base_mins)
 
-        orig_stops = self.find_nearest_stops(orig_lat, orig_lng, max_results=3)
-        dest_stops = self.find_nearest_stops(dest_lat, dest_lng, max_results=3)
+        # Run RAPTOR search unless origin and destination are practically the same spot (< 0.4 km)
+        point_dist_km = haversine(orig_lat, orig_lng, dest_lat, dest_lng)
+        if point_dist_km < 0.4:
+            top_options = []
+            raptor_meta = {
+                "routing_algorithm": "RAPTOR",
+                "max_transfers": max_transfers,
+                "rounds_executed": 0,
+                "footpath_links_count": sum(len(v) for v in self.raptor.footpaths.values()) // 2
+            }
+        else:
+            top_options, raptor_meta = self.raptor.search(
+                orig_lat, orig_lng, orig_name,
+                dest_lat, dest_lng, dest_name,
+                base_mins=base_mins,
+                hour=hour,
+                max_transfers=max_transfers,
+                preference=preference,
+                max_options=3
+            )
 
-        journey_options = []
-
-        # try direct single-bus options first
-        for o_dist, o_sid, o_stop in orig_stops:
-            for d_dist, d_sid, d_stop in dest_stops:
-                if o_sid == d_sid:
-                    continue
-                direct_routes = self._find_direct_routes(o_sid, d_sid)
-                for r in direct_routes:
-                    option = self._build_direct_journey(
-                        r, o_sid, d_sid, o_dist, d_dist, orig_name, dest_name, hour, base_mins
-                    )
-                    if option:
-                        journey_options.append(option)
-
-        # only search transfers if we don't have enough direct options
-        if len(journey_options) < 3:
-            for o_dist, o_sid, o_stop in orig_stops[:2]:
-                for d_dist, d_sid, d_stop in dest_stops[:2]:
-                    if o_sid == d_sid:
-                        continue
-                    transfer_routes = self._find_transfer_routes(o_sid, d_sid)
-                    for r1, xfer_stop, r2 in transfer_routes[:4]:
-                        option = self._build_transfer_journey(
-                            r1, xfer_stop, r2, o_sid, d_sid, o_dist, d_dist, orig_name, dest_name, hour, base_mins
-                        )
-                        if option:
-                            journey_options.append(option)
-
-        # deduplicate by route + duration key
-        unique_options = []
-        seen_keys = set()
-        for opt in journey_options:
-            key = f"{opt['summary_route']}_{opt['total_duration_mins']:.1f}"
-            if key not in seen_keys:
-                seen_keys.add(key)
-                unique_options.append(opt)
-
-        if preference == "least_walking":
-            unique_options.sort(key=lambda x: (x["total_walk_km"], x["total_duration_mins"]))
-        elif preference == "fewer_transfers":
-            unique_options.sort(key=lambda x: (x["transfers_count"], x["total_duration_mins"]))
-        else:  # fastest
-            unique_options.sort(key=lambda x: (x["total_duration_mins"], x["transfers_count"]))
-
-        top_options = unique_options[:3]
+        # Attach OSRM waypoint list to RAPTOR options (max 6 waypoints direct, 8 for transfers)
+        for opt in top_options:
+            raw_wps = opt.pop("_raw_waypoints", None)
+            if raw_wps:
+                max_pts = 8 if opt.get("transfers_count", 0) > 0 else 6
+                opt["_osrm_waypoints"] = _sample_waypoints(raw_wps, max_points=max_pts)
 
         # handles edge case: points so close that walking beats any bus route
         if not top_options:
@@ -350,6 +346,8 @@ class TransitRouter:
                 "option_id": "walk_direct",
                 "title": "Walking Option",
                 "summary_route": "Walk Direct",
+                "routing_algorithm": "RAPTOR",
+                "raptor_round": 0,
                 "total_duration_mins": walk_mins,
                 "formatted_duration": walk_dur_fmt,
                 "departure_clock_time": departure_clock,
@@ -403,6 +401,10 @@ class TransitRouter:
             "departure_clock_time": departure_clock,
             "google_maps_url": gmaps_transit_url,
             "preference": preference,
+            "routing_algorithm": "RAPTOR",
+            "max_transfers": raptor_meta["max_transfers"],
+            "raptor_rounds_executed": raptor_meta["rounds_executed"],
+            "footpath_links_count": raptor_meta["footpath_links_count"],
             "options_count": len(top_options),
             "options": top_options
         }

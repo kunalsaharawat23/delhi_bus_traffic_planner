@@ -148,10 +148,10 @@ def generate_pdf(out_path):
     pdf.key_value('Parameters:', 'origin (str), destination (str), departure_time ("now", "09:00"), preference ("fastest", "fewer_transfers", "least_walking")')
     pdf.key_value(
         'Internal Logic:',
-        'Resolves origin and destination to nearby DTC stops (50 hubs loaded), finds matching direct and 1-transfer '
-        'bus routes (46 directional routes), scores travel times using peak/off-peak corridor speed curves, snaps '
-        'sampled stop waypoints to real streets via OSRM API (with MD5 JSON disk cache in backend/osrm_cache/), '
-        'and attaches Haversine-sorted nearby amenities for both origin and destination.'
+        'Resolves origin and destination to nearby DTC stops (50 hubs loaded), runs RAPTOR (RaptorRouter) '
+        'across Round 1..4 (up to K=3 transfers + precomputed footpaths across 46 directional routes), scores travel times '
+        'using peak/off-peak corridor speed curves, snaps sampled waypoints to real streets via OSRM API '
+        '(with MD5 JSON disk cache in backend/osrm_cache/), and attaches Haversine-sorted nearby amenities.'
     )
     pdf.key_value('Output Payload:', 'origin/destination info & amenities, departure time, options array with legs, stops list, traffic delay, Google Maps URL, and path_coordinates polyline.')
     pdf.ln(3)
@@ -273,15 +273,15 @@ def generate_pdf(out_path):
 
     pdf.set_font('Helvetica', 'B', 9.5)
     pdf.set_text_color(30, 41, 59)
-    pdf.cell(0, 6, 'A. Hub-Prioritized Direct/Transfer Graph Solver + OSRM Geometry', 0, 1, 'L')
+    pdf.cell(0, 6, 'A. RAPTOR Round-Based Solver (K<=3 Transfers) + OSRM Geometry', 0, 1, 'L')
     pdf.set_font('Helvetica', '', 8)
     pdf.set_text_color(71, 85, 105)
     pdf.multi_cell(
         0, 4.5,
-        'TransitRouter searches nearest origin/destination stops via Haversine distance, evaluates direct bus routes '
-        'and 1-transfer interchange routes (prioritizing is_hub=True terminals), calculates corridor-weighted travel times '
-        'plus 0.35 min/stop dwell and half-headway waits, sorts by user preference (fastest / fewer_transfers / least_walking), '
-        'and resolves road-accurate coordinates via fetch_osrm_road_coords() backed by persistent JSON disk caching.'
+        'RaptorRouter (backend/raptor.py) preprocesses ordered route stop sequences, stop-to-route positions, and symmetric '
+        'walking footpaths (<= 1.5 km), executes round-based scans up to K=3 transfers driven by DelhiTrafficModel corridor '
+        'speeds + 0.35 min/stop dwell + headway waits, sorts by user preference, and resolves true road coordinates via '
+        'fetch_osrm_road_coords() backed by persistent JSON disk caching.'
     )
     pdf.ln(2)
 

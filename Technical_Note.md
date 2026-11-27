@@ -8,7 +8,7 @@
 ## 1. Executive Summary & Problem Formulation
 Urban transit routing in Delhi presents distinct challenges due to dynamic congestion variations across major arterial roads (Inner Ring Road, Outer Ring Road, NH-48, Vikas Marg, Mathura Road). Static transit schedules fail to account for time-of-day speed degradation.
 
-**Delhi Transit Flow** couples Delhi Transport Corporation (DTC) GTFS & ONDC e-ticketing telemetry with time-of-day velocity degradation models, direct and 1-transfer stop-graph matching, **OSRM Driving Route road geometry** backed by persistent **JSON disk caching (`backend/osrm_cache/*.json`)**, and proximity-based nearby transit, cafe, and hospital services.
+**Delhi Transit Flow** couples Delhi Transport Corporation (DTC) GTFS & ONDC e-ticketing telemetry with time-of-day velocity degradation models, a **RAPTOR (Round-bAsed Public Transit Optimized Router)** solver supporting up to $K=3$ transfers and precomputed footpaths (`backend/raptor.py`), **OSRM Driving Route road geometry** backed by persistent **JSON disk caching (`backend/osrm_cache/*.json`)**, and proximity-based nearby transit, cafe, and hospital services.
 
 ---
 
@@ -43,11 +43,13 @@ Urban transit routing in Delhi presents distinct challenges due to dynamic conge
 
 ## 3. Algorithmic Formulations & Road Routing
 
-### 3.1. Direct & 1-Transfer Transit Graph Solver
-The transit network models 50 transit stops/hubs (`is_hub` priority) and 24 base bus routes expanded into 46 directional routes:
-- `find_nearest_stops()`: Ranks boarding and alighting candidates using Haversine great-circle distance.
-- `_find_direct_routes()`: Identifies single-bus directional segments where the boarding index precedes alighting index.
-- `_find_transfer_routes()`: Evaluates 1-transfer interchanges across shared stops, prioritizing major transit hubs (`is_hub=True`) and adding a 2-minute platform connection buffer.
+### 3.1. RAPTOR (Round-bAsed Public Transit Optimized Router)
+Implemented cleanly in `backend/raptor.py` (`RaptorRouter`) and integrated via `TransitRouter`:
+- **Startup Preprocessing**: Builds `route_stops` (`46` directional routes from `24` base routes), segment distances (`route_segments`), indexed stop-to-route positions `stop_routes[stop_id] -> [(route_idx, stop_pos)]`, and symmetric inter-stop `footpaths` ($\le 1.5\text{ km}$ at $4.5\text{ km/h}$).
+- **Round-Based Execution ($k = 1 \dots K+1$, default $K=3$)**:
+  - **Round 0**: Maps origin coordinates/landmarks to nearest served stops within $3.0\text{ km}$.
+  - **Rounds $1 \dots 4$ ($0 \dots 3$ Transfers)**: Scans only routes serving stops marked in the prior round, computes headway wait times plus traffic-model segment traversal, applies footpath transfer relaxation, and records parent pointers for full multi-leg reconstruction.
+- **Generalized Transfer Ranking**: Adds a $5\text{ min/transfer}$ convenience weight when sorting `'fastest'` so a direct bus is not displaced by tiny $1\text{–}3\text{ min}$ savings on multi-transfer detours, while preserving fast multi-transfer options across corridors.
 
 Segment traversal time uses corridor-specific speed degradation:
 $$t_{\text{seg}} = \frac{1.18 \times \text{HaversineDistance}(u, v)}{\text{CorridorVelocity}(u \to v, \text{hour})} + \text{DwellTime}$$

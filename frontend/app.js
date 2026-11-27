@@ -1167,14 +1167,15 @@ function renderJourneyOptions(options, originInfo, destInfo) {
     // transfers badge
     var xferBadge = "";
     if (opt.transfers_count > 0) {
-      xferBadge = '<span class="badge badge-transfers">🔄 ' + opt.transfers_count + ' Transfer</span>';
+      var xferWord = opt.transfers_count === 1 ? " Transfer" : " Transfers";
+      xferBadge = '<span class="badge badge-transfers">🔄 ' + opt.transfers_count + xferWord + '</span>';
     } else {
       xferBadge = '<span class="badge badge-bus">Direct Bus</span>';
     }
 
     // itinerary steps for this option
     var stepsHtml = "";
-    opt.legs.forEach(function (leg) {
+    opt.legs.forEach(function (leg, legIdx) {
       var timeWindowPill = "";
       if (leg.time_window) {
         timeWindowPill = '<span class="step-clock-pill">' + leg.time_window + ' (' + Math.round(leg.duration_mins) + ' min)</span>';
@@ -1198,7 +1199,7 @@ function renderJourneyOptions(options, originInfo, destInfo) {
             '</div>' +
           '</div>';
       } else if (leg.type === "transit") {
-        var stopsDetailId = "stops-" + opt.option_id + "-" + leg.route_id;
+        var stopsDetailId = "stops-" + opt.option_id + "-" + legIdx + "-" + leg.route_id;
         var speedLimitHtml = "";
         if (leg.statutory_bus_speed_limit_kmh) {
           var okClass = leg.speed_limit_compliance === "Within Guideline Limit" ? "ok" : "warn";

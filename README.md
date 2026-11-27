@@ -65,9 +65,9 @@ Evaluated across 10 diverse origin-destination transit pairs across Delhi:
                     ┌─────────────────────────────┴─────────────────────────────┐
                     ▼                                                           ▼
      ┌─────────────────────────────┐                             ┌─────────────────────────────┐
-     │ Delhi Traffic Model Engine  │                             │ Delhi Transit Network Graph │
-     │ - 12 Corridors Speed Curves │                             │ - 50 Major Transit Hubs     │
-     │ - 1,004 Spatial Grid Cells  │                             │ - 46 Directional Routes     │
+     │ Delhi Traffic Model Engine  │                             │ RAPTOR + OSRM Route Engine  │
+     │ - 12 Corridors Speed Curves │                             │ - RaptorRouter (K<=3 Xfers) │
+     │ - 1,004 Spatial Grid Cells  │                             │ - Precomputed Footpaths     │
      │ - Congestion Index CI(t)    │                             │ - OSRM Geometry + Disk Cache│
      └──────────────┬──────────────┘                             └──────────────┬──────────────┘
                    │                                                           │
@@ -291,7 +291,9 @@ delhi_bus_traffic_planner/
 ├── backend/                               # Python application core
 │   ├── main.py                            # FastAPI REST endpoints (GET/POST) & static hosting
 │   ├── model.py                           # DelhiTrafficModel: speed curves, congestion & Haversine POIs
-│   ├── router.py                          # TransitRouter: direct/transfer matcher + OSRM road geometry
+│   ├── raptor.py                          # RaptorRouter: K<=3 round-based transit & footpath solver
+│   ├── router.py                          # TransitRouter: wraps RaptorRouter + OSRM road geometry
+│   ├── test_raptor.py                     # Automated unit & API schema integration tests
 │   ├── osrm_cache/                        # Persistent MD5-keyed JSON cache for OSRM route polylines
 │   ├── data_processor.py                  # Raw GPS/Ticketing ETL and aggregation script
 │   └── benchmark.py                       # Automated Google Maps validation suite across 10 pairs

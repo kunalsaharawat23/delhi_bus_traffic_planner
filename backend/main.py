@@ -51,18 +51,23 @@ class JourneyRequest(BaseModel):
     destination: str
     departure_time: Optional[str] = "now"
     preference: Optional[str] = "fastest"
+    max_transfers: Optional[int] = 3
 
 # 1. simple health check endpoint
 @app.get("/api/health")
 def health_check():
     cache_stats = get_osrm_cache_stats()
     total_amenities = sum(len(v) for v in traffic_engine.amenities.values())
-    # return simple status json with live loaded counts & cache stats
+    footpath_links = sum(len(v) for v in transit_router.raptor.footpaths.values()) // 2
+    # return simple status json with live loaded counts, RAPTOR state & cache stats
     return {
         "status": "healthy",
         "city": "Delhi, India",
         "agency": "Delhi Transport Corporation (DTC)",
         "dataset": "GTFS-Realtime October 2026 Vehicle Telemetry",
+        "routing_algorithm": "RAPTOR",
+        "max_transfers_default": 3,
+        "footpath_links_count": footpath_links,
         "stops_loaded": len(transit_router.stops),
         "routes_loaded": len(transit_router.routes),
         "active_fleet_count": len(traffic_engine.fleet),
@@ -78,15 +83,17 @@ def get_directions(
     origin: str = Query(..., description="Origin name, stop ID or 'lat,lng'"),
     destination: str = Query(..., description="Destination name, stop ID or 'lat,lng'"),
     departure_time: str = Query("now", description="Departure time ('now', '09:00', '18:30')"),
-    preference: str = Query("fastest", description="Preference: 'fastest', 'fewer_transfers', 'least_walking'")
+    preference: str = Query("fastest", description="Preference: 'fastest', 'fewer_transfers', 'least_walking'"),
+    max_transfers: int = Query(3, ge=0, le=5, description="Max RAPTOR bus transfers (default: 3)")
 ):
     try:
-        # call router to get the best bus routes
+        # call router (RAPTOR + OSRM road geometry) to get best bus routes
         result = transit_router.plan_journey(
             origin=origin,
             destination=destination,
             departure_time=departure_time,
-            preference=preference
+            preference=preference,
+            max_transfers=max_transfers
         )
         return result
     except Exception as e:
@@ -101,7 +108,8 @@ def post_directions(req: JourneyRequest):
         origin=req.origin,
         destination=req.destination,
         departure_time=req.departure_time or "now",
-        preference=req.preference or "fastest"
+        preference=req.preference or "fastest",
+        max_transfers=req.max_transfers if req.max_transfers is not None else 3
     )
 
 # 3. traffic status for main delhi roads
