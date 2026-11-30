@@ -96,8 +96,10 @@ def get_directions(
             max_transfers=max_transfers
         )
         return result
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
     except Exception as e:
-        # return error message if something fails
+        # return error message if unexpected server error occurs
         print("Error in /api/directions:", e)
         raise HTTPException(status_code=500, detail=str(e))
 

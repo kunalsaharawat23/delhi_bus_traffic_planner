@@ -16,11 +16,11 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
   
-  <!-- Leaflet map CSS library -->
-  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+  <!-- Vendored Leaflet map CSS library (offline-ready) -->
+  <link rel="stylesheet" href="/static/vendor/leaflet/leaflet.css" />
   
   <!-- Custom stylesheet with cache bust -->
-  <link rel="stylesheet" href="/static/style.css?v=4.2">
+  <link rel="stylesheet" href="/static/style.css?v=4.3">
 </head>
 <body>
   <div class="app-container">
@@ -368,23 +368,23 @@
           <div class="benchmark-summary-grid">
             <div class="metric-card">
               <span class="metric-label">Overall Accuracy Score</span>
-              <div class="metric-value highlight" id="bm-overall-accuracy">87.2%</div>
+              <div class="metric-value highlight" id="bm-overall-accuracy">87.6%</div>
               <span class="metric-sub">Mean similarity with Google Maps</span>
             </div>
             <div class="metric-card">
               <span class="metric-label">R² Correlation Score</span>
-              <div id="bm-r2" class="metric-value">0.820</div>
-              <span class="metric-sub">Pearson R = 0.906</span>
+              <div id="bm-r2" class="metric-value">0.7052</div>
+              <span class="metric-sub">ONDC Holdout R² = 0.887</span>
             </div>
             <div class="metric-card">
               <span class="metric-label">Off-Peak Mean Error</span>
-              <div class="metric-value" id="bm-offpeak-error">10.4%</div>
-              <span class="metric-sub">Average variance ±5.8 min</span>
+              <div class="metric-value" id="bm-offpeak-error">14.4%</div>
+              <span class="metric-sub">Empirical GPS+ONDC recovery</span>
             </div>
             <div class="metric-card">
               <span class="metric-label">Peak Mean Error</span>
-              <div class="metric-value" id="bm-peak-error">15.1%</div>
-              <span class="metric-sub">Includes traffic bottleneck dynamics</span>
+              <div class="metric-value" id="bm-peak-error">10.5%</div>
+              <span class="metric-sub">Verified 09:00 rush telemetry</span>
             </div>
           </div>
 
@@ -411,7 +411,7 @@
           </div>
 
           <div class="methodology-note">
-            <strong>Methodology & Architecture Note:</strong> This system combines 31.29M DTC GPS records and 2.56M ONDC ticketing records for travel-time prediction, renders true street geometry via the <strong>OSRM Driving Route API</strong> cached persistently in <code>backend/osrm_cache/*.json</code>, and cross-checks all REST APIs in real time with live latency telemetry.
+            <strong>Methodology & Architecture Note:</strong> Combines 1.04M sampled DTC GPS records (12 corridors + 1,004 spatial grid cells) with 2.56M ONDC ticket records (<code>October-Delhi.csv</code>, chronological holdout <strong>R² = 0.887, MAE = 717.7 pax/hr</strong>), solves multi-criteria journeys up to K=3 transfers via <strong>RAPTOR</strong> + Dijkstra baseline, and renders cached <strong>OSRM Driving Route</strong> geometry from <code>backend/osrm_cache/*.json</code>.
           </div>
         </div>
       </div>
@@ -503,7 +503,7 @@
 
   </div>
 
-  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
-  <script src="/static/app.js?v=4.2"></script>
+  <script src="/static/vendor/leaflet/leaflet.js"></script>
+  <script src="/static/app.js?v=4.3"></script>
 </body>
 </html>

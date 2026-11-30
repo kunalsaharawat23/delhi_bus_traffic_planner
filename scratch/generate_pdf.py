@@ -203,7 +203,7 @@ def generate_pdf(out_path):
     # API 8: /api/benchmark
     pdf.api_card_header('GET', '/api/benchmark', 'Algorithmic Accuracy Benchmark API')
     pdf.key_value('Purpose:', 'Benchmarks peak (09:00) and off-peak (14:00) predictions against Google Maps references across 10 Delhi corridors.')
-    pdf.key_value('Internal Logic:', 'Runs transit_router.plan_journey() on 10 canonical corridor pairs and computes peak/off-peak percentage error, R^2 correlation, and overall accuracy score (~87.2%, R^2 = 0.8204). (Header Validation Suite button was removed from UI; API stays active.)')
+    pdf.key_value('Internal Logic:', 'Runs transit_router.plan_journey() on 10 canonical corridor pairs using empirical GPS + ONDC speeds (~87.6% accuracy, R^2 = 0.7052; ONDC ridership holdout R^2 = 0.887, MAE = 717.7 pax/hr).')
     pdf.key_value('Output Payload:', 'status, benchmark_pairs_tested (10), MAPE peak/off-peak, correlation_with_google_maps_r2, overall_model_accuracy_score, and sample_pairs.')
     pdf.ln(3)
 

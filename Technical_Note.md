@@ -45,10 +45,10 @@ Urban transit routing in Delhi presents distinct challenges due to dynamic conge
 
 ### 3.1. RAPTOR (Round-bAsed Public Transit Optimized Router)
 Implemented cleanly in `backend/raptor.py` (`RaptorRouter`) and integrated via `TransitRouter`:
-- **Startup Preprocessing**: Builds `route_stops` (`46` directional routes from `24` base routes), segment distances (`route_segments`), indexed stop-to-route positions `stop_routes[stop_id] -> [(route_idx, stop_pos)]`, and symmetric inter-stop `footpaths` ($\le 1.5\text{ km}$ at $4.5\text{ km/h}$).
-- **Round-Based Execution ($k = 1 \dots K+1$, default $K=3$)**:
-  - **Round 0**: Maps origin coordinates/landmarks to nearest served stops within $3.0\text{ km}$.
-  - **Rounds $1 \dots 4$ ($0 \dots 3$ Transfers)**: Scans only routes serving stops marked in the prior round, computes headway wait times plus traffic-model segment traversal, applies footpath transfer relaxation, and records parent pointers for full multi-leg reconstruction.
+- **Startup Preprocessing**: Builds `route_stops` (`48` directional routes from `25` base routes covering all `50/50` stops with `0` orphans), segment distances (`route_segments`), indexed stop-to-route positions `stop_routes[stop_id] -> [(route_idx, stop_pos)]`, and symmetric inter-stop `footpaths` ($\le 1.5\text{ km}$ at $4.5\text{ km/h}$).
+- **Round-Based Multi-Criteria Search ($k = 1 \dots K+1$, default $K=3$)**:
+  - **Round 0**: Maps origin coordinates/landmarks (or strict **HTTP 400** on unknown/out-of-bounds locations) to nearest served stops within $3.0\text{ km}$.
+  - **Rounds $1 \dots 4$ ($0 \dots 3$ Transfers)**: Uses empirical corridor speeds (`hourly_profiles` + `1,004` spatial grid cells in `delhi_traffic_model.json`) combined with empirical ONDC ticketing dwell & crowd profiles (`2,559,899` rows, chronological holdout $R^2 = 0.887$, $\text{MAE} = 717.7\text{ pax/hr}$), maintains Pareto `(arrival_time, transfers, crowd_score)` bags per stop, and compares runtime against `run_dijkstra_baseline()`.
 - **Generalized Transfer Ranking**: Adds a $5\text{ min/transfer}$ convenience weight when sorting `'fastest'` so a direct bus is not displaced by tiny $1\text{–}3\text{ min}$ savings on multi-transfer detours, while preserving fast multi-transfer options across corridors.
 
 Segment traversal time uses corridor-specific speed degradation:
@@ -84,7 +84,7 @@ Walking durations in the *Nearest Transit, Cafes & Hospitals* panel use $80\text
 | `GET /api/stops` | `get_stops()` | `query` (optional) | Directory of 50 Delhi transit terminals and confirmed bus stops. |
 | `GET /api/routes` | `get_routes()` | None | Master directory of 46 directional DTC routes with stops and headways. |
 | `GET /api/speed-limits` | `get_speed_limits()` | None | Statutory speed limits across 12 corridors (Delhi Traffic Police / MoRTH). |
-| `GET /api/benchmark` | `get_benchmark()` | None | Evaluates 10 canonical corridor pairs (09:00 Peak & 14:00 Off-Peak): $87.2\%$ accuracy, $R^2 = 0.8204$. |
+| `GET /api/benchmark` | `get_benchmark()` | None | Evaluates 10 canonical corridor pairs (09:00 Peak & 14:00 Off-Peak): $87.6\%$ accuracy, $R^2 = 0.7052$ (plus ONDC holdout $R^2 = 0.887$). |
 | `GET /api/health` | `health_check()` | None | Readiness probe returning loaded stops, directional routes, and active fleet size. |
 
 ---

@@ -500,6 +500,7 @@
         "connaught_place",
         "dhaula_kuan",
         "delhi_cantt",
+        "airport_t1",
         "mahipalpur",
         "airport_t3",
         "kapashera_border"
@@ -599,6 +600,7 @@
       "stops": [
         "vasant_kunj",
         "munirka",
+        "rk_puram",
         "moti_bagh",
         "dhaula_kuan",
         "connaught_place"
@@ -810,6 +812,21 @@
       "corridor": "vikas_marg",
       "headway_mins": 10,
       "type": "NCR Intercity"
+    },
+    {
+      "route_id": "131",
+      "name": "Route 131",
+      "long_name": "Narela Terminal \u2194 Kashmere Gate ISBT",
+      "stops": [
+        "narela_t",
+        "azadpur_t",
+        "gtb_nagar",
+        "civil_lines",
+        "kashmere_gate"
+      ],
+      "corridor": "gt_karnal_road",
+      "headway_mins": 12,
+      "type": "North Trunk"
     }
   ],
   "edges": [
@@ -1148,10 +1165,19 @@
     },
     {
       "from_stop": "delhi_cantt",
+      "to_stop": "airport_t1",
+      "route_id": "729",
+      "route_name": "Route 729",
+      "distance_km": 4.88,
+      "corridor": "nh48_airport_corridor",
+      "headway_mins": 10
+    },
+    {
+      "from_stop": "airport_t1",
       "to_stop": "mahipalpur",
       "route_id": "729",
       "route_name": "Route 729",
-      "distance_km": 7.93,
+      "distance_km": 3.34,
       "corridor": "nh48_airport_corridor",
       "headway_mins": 10
     },
@@ -1445,10 +1471,19 @@
     },
     {
       "from_stop": "munirka",
+      "to_stop": "rk_puram",
+      "route_id": "620",
+      "route_name": "Route 620",
+      "distance_km": 2.02,
+      "corridor": "aurobindo_marg",
+      "headway_mins": 12
+    },
+    {
+      "from_stop": "rk_puram",
       "to_stop": "moti_bagh",
       "route_id": "620",
       "route_name": "Route 620",
-      "distance_km": 3.51,
+      "distance_km": 2.3,
       "corridor": "aurobindo_marg",
       "headway_mins": 12
     },
@@ -2117,9 +2152,45 @@
       "distance_km": 2.27,
       "corridor": "vikas_marg",
       "headway_mins": 10
+    },
+    {
+      "from_stop": "narela_t",
+      "to_stop": "azadpur_t",
+      "route_id": "131",
+      "route_name": "Route 131",
+      "distance_km": 22.49,
+      "corridor": "gt_karnal_road",
+      "headway_mins": 12
+    },
+    {
+      "from_stop": "azadpur_t",
+      "to_stop": "gtb_nagar",
+      "route_id": "131",
+      "route_name": "Route 131",
+      "distance_km": 3.89,
+      "corridor": "gt_karnal_road",
+      "headway_mins": 12
+    },
+    {
+      "from_stop": "gtb_nagar",
+      "to_stop": "civil_lines",
+      "route_id": "131",
+      "route_name": "Route 131",
+      "distance_km": 3.33,
+      "corridor": "gt_karnal_road",
+      "headway_mins": 12
+    },
+    {
+      "from_stop": "civil_lines",
+      "to_stop": "kashmere_gate",
+      "route_id": "131",
+      "route_name": "Route 131",
+      "distance_km": 1.79,
+      "corridor": "gt_karnal_road",
+      "headway_mins": 12
     }
   ],
   "total_stops": 50,
-  "total_routes": 24,
-  "total_edges": 145
+  "total_routes": 25,
+  "total_edges": 151
 }

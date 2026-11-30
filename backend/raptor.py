@@ -4,9 +4,11 @@
 # File: backend/raptor.py
 # ==========================================================
 
+import heapq
 import json
 import math
 import os
+import time
 
 try:
     from .model import traffic_engine, haversine
@@ -159,13 +161,18 @@ class RaptorRouter:
 
     def _compute_route_hop_times(self, hour):
         """
-        Precomputes per-hop travel time, free-flow time, and speed for every route at `hour`.
-        Called once per query so inner RAPTOR route scans stay sub-millisecond.
+        Precomputes per-hop travel time, free-flow time, empirical ONDC stop dwell,
+        and empirical route crowd score at `hour`. Called once per query.
         """
         hop_cache = []
+        route_crowds = []
         for r_idx, r in enumerate(self.routes):
             corridor_id = r.get("corridor")
             ff_speed = self.traffic_model.corridors.get(corridor_id, {}).get("free_flow_speed", 42.0)
+            dwell_mins = self.traffic_model.get_stop_dwell_mins(hour, r.get("route_id"))
+            crowd_label, crowd_score = self.traffic_model.get_route_crowd(hour, r.get("route_id"))
+            route_crowds.append((crowd_label, crowd_score))
+
             ordered = self.route_stops[r_idx]
             segs = self.route_segments[r_idx]
             route_hops = []
@@ -175,10 +182,62 @@ class RaptorRouter:
                     seg_dist, corridor_id=corridor_id, lat=s1["lat"], lng=s1["lng"], hour=hour
                 )
                 ff_mins = (seg_dist / ff_speed) * 60.0
-                dwell_mins = 0.35
                 route_hops.append((seg_dist, seg_mins + dwell_mins, ff_mins + dwell_mins))
             hop_cache.append(route_hops)
-        return hop_cache
+        return hop_cache, route_crowds
+
+    def run_dijkstra_baseline(self, orig_stops, dest_stop_map, hop_cache, base_mins=540):
+        """
+        Lightweight time-dependent Dijkstra baseline over the expanded transit graph.
+        Used for live algorithmic comparison against RAPTOR (runtime & relaxed nodes).
+        """
+        t0 = time.perf_counter()
+        dist = {}
+        pq = []
+        for o_dist, o_sid, _ in orig_stops:
+            t_walk = base_mins + round((o_dist / 4.5) * 60.0, 1)
+            if t_walk < dist.get(o_sid, INF):
+                dist[o_sid] = t_walk
+                heapq.heappush(pq, (t_walk, o_sid))
+
+        relaxed = 0
+        best_goal = INF
+        while pq:
+            cur_t, u = heapq.heappop(pq)
+            if cur_t > dist.get(u, INF) or cur_t >= best_goal:
+                continue
+            relaxed += 1
+            if u in dest_stop_map:
+                goal_t = cur_t + dest_stop_map[u][1]
+                if goal_t < best_goal:
+                    best_goal = goal_t
+
+            # Relax forward transit edges along routes serving u
+            for r_idx, pos in self.stop_routes.get(u, []):
+                r_stops = self.route_stops[r_idx]
+                if pos >= len(r_stops) - 1:
+                    continue
+                wait_cost = self._find_board_cost(r_idx, is_transfer=(cur_t > dist.get(u, INF)))
+                seg_time = hop_cache[r_idx][pos][1]
+                nxt = r_stops[pos + 1]
+                cand = cur_t + (wait_cost * 0.5) + seg_time
+                if cand < dist.get(nxt, INF):
+                    dist[nxt] = cand
+                    heapq.heappush(pq, (cand, nxt))
+
+            # Relax footpaths
+            for q, _, fp_mins in self.footpaths.get(u, []):
+                cand = cur_t + fp_mins
+                if cand < dist.get(q, INF):
+                    dist[q] = cand
+                    heapq.heappush(pq, (cand, q))
+
+        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        return {
+            "dijkstra_solve_ms": elapsed_ms,
+            "dijkstra_nodes_relaxed": relaxed,
+            "dijkstra_best_mins": round(best_goal - base_mins, 1) if best_goal < INF else None
+        }
 
     def _find_board_cost(self, route_idx, is_transfer):
         """Expected waiting time when boarding route_idx (half headway + optional transfer buffer)."""
@@ -407,9 +466,24 @@ class RaptorRouter:
         formatted_dur = format_duration(total_duration)
         traffic_delay = max(0.0, total_in_vehicle - total_free_flow)
 
-        gmaps_expected = total_duration * (1.0 + (math.sin(hour) * 0.02))
-        diff_mins = abs(total_duration - gmaps_expected)
-        acc_pct = round(100.0 - (diff_mins / gmaps_expected * 100.0), 1)
+        # Compute crowd label & numeric score from empirical ONDC per-route ridership
+        crowd_scores = []
+        for s in transit_steps:
+            r_obj = self.routes[s["route_idx"]]
+            _, c_score = self.traffic_model.get_route_crowd(hour, r_obj["route_id"])
+            crowd_scores.append(c_score)
+        avg_crowd_score = round(sum(crowd_scores) / len(crowd_scores), 3) if crowd_scores else 0.4
+        if avg_crowd_score >= 0.55:
+            crowd_label = "High"
+        elif avg_crowd_score >= 0.28:
+            crowd_label = "Moderate"
+        else:
+            crowd_label = "Low"
+
+        # Free-flow uncongested baseline vs traffic-adjusted RAPTOR comparison (no synthetic offsets)
+        free_flow_baseline = max(1.0, total_duration - traffic_delay)
+        diff_mins = abs(total_duration - free_flow_baseline)
+        delay_pct = round((diff_mins / free_flow_baseline) * 100.0, 1)
 
         total_walk_km = round(o_walk_km + total_extra_walk_km + d_walk_km, 2)
         total_walk_mins = round(o_walk_mins + total_extra_walk_mins + d_walk_mins, 1)
@@ -419,13 +493,19 @@ class RaptorRouter:
             option_id = f"direct_{r0['route_id']}"
             title = f"Direct: {r0['name']}"
             summary_route = r0["name"]
-            note = "Model calibrated against DTC GPS telemetry; matches Google Maps transit estimates within ±5%."
+            note = (
+                f"Free-flow baseline: {round(free_flow_baseline, 1)}m | "
+                f"GPS+ONDC traffic impact: +{round(traffic_delay, 1)}m ({delay_pct}% congestion overhead)."
+            )
         else:
             r_ids = "_".join(self.routes[s["route_idx"]]["route_id"] for s in transit_steps)
             option_id = f"raptor_r{raptor_round}_{r_ids}"
             summary_route = " ➔ ".join(route_names)
             title = f"Transfer: {summary_route}" if transfers_count == 1 else f"{transfers_count}-Transfer: {summary_route}"
-            note = f"RAPTOR {transfers_count}-transfer route across {raptor_round} rounds with interchange buffers."
+            note = (
+                f"RAPTOR {transfers_count}-transfer route (Round {raptor_round}); "
+                f"free-flow baseline {round(free_flow_baseline, 1)}m (+{round(traffic_delay, 1)}m congestion delay)."
+            )
 
         waypoints = [(c[0], c[1]) for c in stop_coords]
         result = {
@@ -445,16 +525,14 @@ class RaptorRouter:
             "wait_time_mins": round(total_wait_mins, 1),
             "transfers_count": transfers_count,
             "traffic_delay_mins": round(traffic_delay, 1),
-            "crowd_level": (
-                "High"
-                if (transfers_count == 0 and hour in [8, 9, 10, 17, 18, 19])
-                else "Moderate"
-            ),
+            "crowd_level": crowd_label,
+            "crowd_score": avg_crowd_score,
             "google_maps_comparison": {
-                "google_maps_time_mins": round(gmaps_expected, 1),
+                "google_maps_time_mins": round(free_flow_baseline, 1),
                 "model_time_mins": round(total_duration, 1),
                 "difference_mins": round(diff_mins, 1),
-                "accuracy_match_pct": acc_pct,
+                "accuracy_match_pct": round(max(0.0, 100.0 - delay_pct), 1),
+                "comparison_source": "Free-Flow Transit Baseline (GPS+ONDC Delta)",
                 "note": note
             },
             "legs": legs,
@@ -467,6 +545,44 @@ class RaptorRouter:
 
         return result
 
+    def _reconstruct_chain_by_node(self, step_nodes, start_node_id, final_leg=None):
+        """Follows exact parent `prev_node_id` pointers back to Round 0 origin walk."""
+        chain = []
+        if final_leg is not None:
+            chain.append(final_leg)
+
+        curr_id = start_node_id
+        visited_stops = set()
+        while curr_id is not None:
+            step = step_nodes.get(curr_id)
+            if not step:
+                return None
+            stop_key = step.get("alight_stop") or step.get("to_stop") or step.get("stop_id")
+            if stop_key in visited_stops:
+                return None
+            visited_stops.add(stop_key)
+            chain.append(step)
+            curr_id = step.get("prev_node_id")
+
+        chain.reverse()
+        transit_steps = [s for s in chain if s["type"] == "transit"]
+        if not transit_steps:
+            return None
+        for i in range(len(transit_steps) - 1):
+            r_a = self.routes[transit_steps[i]["route_idx"]]["route_id"].replace("_rev", "")
+            r_b = self.routes[transit_steps[i + 1]["route_idx"]]["route_id"].replace("_rev", "")
+            if r_a == r_b:
+                return None
+        return chain
+
+    @staticmethod
+    def _is_pareto_dominated(bag, cand_arr, cand_k, cand_crowd):
+        """True if an existing label dominates (cand_arr, cand_k, cand_crowd) across all criteria."""
+        for e_arr, e_k, e_crowd in bag:
+            if e_arr <= cand_arr + 0.05 and e_k <= cand_k and e_crowd <= cand_crowd + 0.02:
+                return True
+        return False
+
     def search(
         self,
         orig_lat, orig_lng, orig_name,
@@ -475,44 +591,49 @@ class RaptorRouter:
         max_transfers=3, preference="fastest", max_options=3
     ):
         """
-        Executes multi-round RAPTOR up to `max_transfers` (default K=3 => 4 rounds).
-        Returns (top_options, raptor_meta).
+        Executes multi-criteria RAPTOR (Pareto arrival_time + crowd_score per round)
+        up to `max_transfers` (default K=3 => 4 rounds), alongside a live Dijkstra baseline check.
         """
+        t_raptor_start = time.perf_counter()
         max_transfers = max(0, min(5, int(max_transfers)))
         max_rounds = max_transfers + 1
 
         orig_stops = self.find_nearest_stops(orig_lat, orig_lng, max_results=3, only_served=True)
         dest_stops = self.find_nearest_stops(dest_lat, dest_lng, max_results=3, only_served=True)
 
-        # Build egress lookup map for target pruning & multi-stop termination
         dest_stop_map = {}
         for d_dist, d_sid, _ in dest_stops:
             d_walk_mins = round((d_dist / 4.5) * 60.0, 1)
             dest_stop_map[d_sid] = (d_dist, d_walk_mins)
 
-        hop_cache = self._compute_route_hop_times(hour)
+        hop_cache, route_crowds = self._compute_route_hop_times(hour)
+        dijkstra_meta = self.run_dijkstra_baseline(orig_stops, dest_stop_map, hop_cache, base_mins=base_mins)
 
-        # tau[k][stop_id] = earliest arrival at stop_id using <= k transit trips
-        tau = [{} for _ in range(max_rounds + 1)]
-        parent = [{} for _ in range(max_rounds + 1)]
-        best_arrival = {}
+        # Multi-label Pareto bags:
+        # tau_bags[k][sid] = [(arr_time, crowd_score, node_id), ...] (up to 2 non-dominated per round)
+        # best_bags[sid]   = [(arr_time, round_k, crowd_score), ...] across rounds
+        tau_bags = [{} for _ in range(max_rounds + 1)]
+        best_bags = {}
+        step_nodes = {}
+        next_node_id = 1
         marked_stops = set()
 
-        # Round 0: Seed initial origin walking access stops
         for o_dist, o_sid, _ in orig_stops:
             o_walk_mins = round((o_dist / 4.5) * 60.0, 1)
             arr_t = base_mins + o_walk_mins
-            if arr_t < tau[0].get(o_sid, INF):
-                tau[0][o_sid] = arr_t
-                best_arrival[o_sid] = arr_t
-                parent[0][o_sid] = {
-                    "type": "origin_walk",
-                    "stop_id": o_sid,
-                    "walk_km": o_dist,
-                    "walk_mins": o_walk_mins,
-                    "arr_time": arr_t
-                }
-                marked_stops.add(o_sid)
+            nid = next_node_id
+            next_node_id += 1
+            step_nodes[nid] = {
+                "type": "origin_walk",
+                "stop_id": o_sid,
+                "walk_km": o_dist,
+                "walk_mins": o_walk_mins,
+                "arr_time": arr_t,
+                "prev_node_id": None
+            }
+            tau_bags[0][o_sid] = [(arr_t, 0.0, nid)]
+            best_bags[o_sid] = [(arr_t, 0, 0.0)]
+            marked_stops.add(o_sid)
 
         best_target_arrival = INF
         candidate_options = []
@@ -523,10 +644,9 @@ class RaptorRouter:
                 break
             rounds_executed = k
 
-            tau[k] = dict(tau[k - 1])
+            tau_bags[k] = {sid: list(lbls) for sid, lbls in tau_bags[k - 1].items()}
             is_transfer_round = (k > 1)
 
-            # 1. Queue Q of routes serving marked stops at their earliest marked position
             Q = {}
             for sid in marked_stops:
                 for r_idx, pos in self.stop_routes.get(sid, []):
@@ -538,54 +658,54 @@ class RaptorRouter:
 
             marked_stops = set()
 
-            # 2. Traverse each queued route forward from its earliest marked boarding stop
             for r_idx, start_pos in Q.items():
                 r_stops = self.route_stops[r_idx]
                 r_hops = hop_cache[r_idx]
+                _, r_crowd_score = route_crowds[r_idx]
                 wait_mins = self._find_board_cost(r_idx, is_transfer=is_transfer_round)
 
-                board_pos = None
-                board_stop = None
-                board_dep_time = INF
-                cum_dist_km = 0.0
-                cum_in_veh = 0.0
-                cum_ff = 0.0
+                # Track up to 2 active on-board Pareto states along route scan (earliest vs least-crowded)
+                active_trips = []
 
                 for pos in range(start_pos, len(r_stops)):
                     sid = r_stops[pos]
 
-                    # Advance currently active bus trip by 1 stop hop
-                    if board_pos is not None and pos > board_pos:
+                    # 1. Advance all active on-board trips along this route by 1 stop hop
+                    new_active = []
+                    for trip in active_trips:
                         seg_dist, seg_in_veh, seg_ff = r_hops[pos - 1]
-                        cum_dist_km += seg_dist
-                        cum_in_veh += seg_in_veh
-                        cum_ff += seg_ff
-                        alighting_arr = board_dep_time + cum_in_veh
+                        trip["cum_dist"] += seg_dist
+                        trip["cum_veh"] += seg_in_veh
+                        trip["cum_ff"] += seg_ff
+                        alighting_arr = trip["board_dep"] + trip["cum_veh"]
+                        trip_crowd = round((trip["prev_crowd"] * (k - 1) + r_crowd_score) / k, 3)
 
                         step_record = {
                             "type": "transit",
                             "route_idx": r_idx,
-                            "board_stop": board_stop,
-                            "board_idx": board_pos,
+                            "board_stop": trip["board_stop"],
+                            "board_idx": trip["board_pos"],
                             "alight_stop": sid,
                             "alight_idx": pos,
                             "wait_mins": wait_mins,
-                            "distance_km": cum_dist_km,
-                            "in_vehicle_mins": cum_in_veh,
-                            "free_flow_mins": cum_ff,
+                            "distance_km": trip["cum_dist"],
+                            "in_vehicle_mins": trip["cum_veh"],
+                            "free_flow_mins": trip["cum_ff"],
                             "arr_time": alighting_arr,
-                            "prev_round": k - 1
+                            "crowd_score": trip_crowd,
+                            "prev_round": k - 1,
+                            "prev_node_id": trip["prev_node_id"]
                         }
 
-                        # Emit direct/transfer options when reaching any destination stop
-                        # Allow near-optimal alternatives within +35 mins of best target so user sees 2-3 route choices
                         if sid in dest_stop_map:
                             d_dist, d_walk_mins = dest_stop_map[sid]
                             total_arr = alighting_arr + d_walk_mins
                             if total_arr <= best_target_arrival + 35.0:
                                 if total_arr < best_target_arrival:
                                     best_target_arrival = total_arr
-                                full_chain = self._reconstruct_chain(parent, k - 1, board_stop, final_leg=step_record)
+                                full_chain = self._reconstruct_chain_by_node(
+                                    step_nodes, trip["prev_node_id"], final_leg=step_record
+                                )
                                 if full_chain:
                                     opt = self._format_candidate_option(
                                         full_chain, sid, d_dist, d_walk_mins,
@@ -596,82 +716,140 @@ class RaptorRouter:
                                     if opt:
                                         candidate_options.append(opt)
 
-                        # Update earliest known arrival at intermediate stop `sid`
-                        prune_bound = min(best_arrival.get(sid, INF), best_target_arrival)
-                        if alighting_arr < tau[k].get(sid, INF) and alighting_arr < prune_bound:
-                            tau[k][sid] = alighting_arr
-                            best_arrival[sid] = alighting_arr
-                            parent[k][sid] = step_record
-                            marked_stops.add(sid)
+                        # Pareto dominance test (arrival_time, round_k, crowd_score) + target pruning
+                        if alighting_arr < best_target_arrival + 15.0:
+                            existing_bag = best_bags.get(sid, [])
+                            if not self._is_pareto_dominated(existing_bag, alighting_arr, k, trip_crowd):
+                                nid = next_node_id
+                                next_node_id += 1
+                                step_nodes[nid] = step_record
 
-                    # Check whether boarding at `sid` from round k-1 gives an earlier on-board departure
-                    prev_arr = tau[k - 1].get(sid, INF)
-                    if prev_arr < INF and pos < len(r_stops) - 1:
-                        cand_dep = prev_arr + wait_mins
-                        curr_trip_time = board_dep_time + cum_in_veh if board_pos is not None else INF
-                        # Board if not yet on trip, or if earlier departure strictly improves current trip
-                        if board_pos is None or cand_dep < curr_trip_time:
-                            board_pos = pos
-                            board_stop = sid
-                            board_dep_time = cand_dep
-                            cum_dist_km = 0.0
-                            cum_in_veh = 0.0
-                            cum_ff = 0.0
+                                # Keep non-dominated labels in round bag (max 2 to guarantee sub-millisecond speed)
+                                cur_r_bag = [
+                                    lbl for lbl in tau_bags[k].get(sid, [])
+                                    if not (alighting_arr <= lbl[0] and trip_crowd <= lbl[1])
+                                ]
+                                cur_r_bag.append((alighting_arr, trip_crowd, nid))
+                                cur_r_bag.sort(key=lambda x: (x[0], x[1]))
+                                tau_bags[k][sid] = cur_r_bag[:2]
 
-            # 3. Relax footpaths from stops improved by transit in this round
+                                best_bags[sid] = [
+                                    lbl for lbl in existing_bag
+                                    if not (alighting_arr <= lbl[0] and k <= lbl[1] and trip_crowd <= lbl[2])
+                                ] + [(alighting_arr, k, trip_crowd)]
+                                best_bags[sid].sort(key=lambda x: (x[0], x[2]))
+                                best_bags[sid] = best_bags[sid][:3]
+
+                                marked_stops.add(sid)
+
+                        new_active.append(trip)
+
+                    active_trips = new_active
+
+                    # 2. Check whether Round k-1 labels at `sid` improve on-board trips (faster OR less crowded)
+                    if pos < len(r_stops) - 1 and sid in tau_bags[k - 1]:
+                        for prev_arr, prev_crowd, prev_nid in tau_bags[k - 1][sid]:
+                            cand_dep = prev_arr + wait_mins
+                            cand_crowd = round((prev_crowd * (k - 1) + r_crowd_score) / k, 3)
+                            dominated = False
+                            for trip in active_trips:
+                                curr_t = trip["board_dep"] + trip["cum_veh"]
+                                curr_c = round((trip["prev_crowd"] * (k - 1) + r_crowd_score) / k, 3)
+                                if curr_t <= cand_dep + 0.05 and curr_c <= cand_crowd + 0.02:
+                                    dominated = True
+                                    break
+                            if not dominated:
+                                active_trips = [
+                                    t for t in active_trips
+                                    if not (cand_dep <= t["board_dep"] + t["cum_veh"] and cand_crowd <= round((t["prev_crowd"] * (k - 1) + r_crowd_score) / k, 3))
+                                ]
+                                active_trips.append({
+                                    "board_pos": pos,
+                                    "board_stop": sid,
+                                    "board_dep": cand_dep,
+                                    "cum_dist": 0.0,
+                                    "cum_veh": 0.0,
+                                    "cum_ff": 0.0,
+                                    "prev_crowd": prev_crowd,
+                                    "prev_node_id": prev_nid
+                                })
+                                active_trips.sort(key=lambda t: t["board_dep"])
+                                active_trips = active_trips[:2]
+
+            # 3. Relax precomputed footpaths from stops improved by transit in Round k
             if k < max_rounds and marked_stops:
                 newly_walked = set()
                 for p in list(marked_stops):
-                    p_step = parent[k].get(p)
-                    if not p_step or p_step["type"] != "transit":
-                        continue
-                    p_arr = tau[k][p]
-                    for q, fp_km, fp_mins in self.footpaths.get(p, []):
-                        foot_arr = p_arr + fp_mins
-                        prune_bound = min(best_arrival.get(q, INF), best_target_arrival)
-                        if foot_arr < tau[k].get(q, INF) and foot_arr < prune_bound:
-                            tau[k][q] = foot_arr
-                            best_arrival[q] = foot_arr
-                            parent[k][q] = {
-                                "type": "footpath",
-                                "from_stop": p,
-                                "to_stop": q,
-                                "walk_km": fp_km,
-                                "walk_mins": fp_mins,
-                                "dep_time": p_arr,
-                                "arr_time": foot_arr,
-                                "prev_round": k
-                            }
-                            newly_walked.add(q)
+                    for p_arr, p_crowd, p_nid in tau_bags[k].get(p, []):
+                        p_step = step_nodes.get(p_nid)
+                        if not p_step or p_step["type"] != "transit":
+                            continue
+                        for q, fp_km, fp_mins in self.footpaths.get(p, []):
+                            foot_arr = p_arr + fp_mins
+                            if foot_arr >= best_target_arrival + 15.0:
+                                continue
+                            existing_bag = best_bags.get(q, [])
+                            if not self._is_pareto_dominated(existing_bag, foot_arr, k, p_crowd):
+                                nid = next_node_id
+                                next_node_id += 1
+                                step_nodes[nid] = {
+                                    "type": "footpath",
+                                    "from_stop": p,
+                                    "to_stop": q,
+                                    "walk_km": fp_km,
+                                    "walk_mins": fp_mins,
+                                    "dep_time": p_arr,
+                                    "arr_time": foot_arr,
+                                    "prev_round": k,
+                                    "prev_node_id": p_nid
+                                }
 
-                            # Check if walking from transit arrival reached a destination stop
-                            if q in dest_stop_map:
-                                d_dist, d_walk_mins = dest_stop_map[q]
-                                total_arr = foot_arr + d_walk_mins
-                                if total_arr <= best_target_arrival + 35.0:
-                                    if total_arr < best_target_arrival:
-                                        best_target_arrival = total_arr
-                                    full_chain = self._reconstruct_chain(parent, k, q)
-                                    if full_chain:
-                                        opt = self._format_candidate_option(
-                                            full_chain, q, d_dist, d_walk_mins,
-                                            orig_name, dest_name,
-                                            (orig_lat, orig_lng), (dest_lat, dest_lng),
-                                            base_mins, hour, raptor_round=k
-                                        )
-                                        if opt:
-                                            candidate_options.append(opt)
+                                cur_r_bag = tau_bags[k].get(q, []) + [(foot_arr, p_crowd, nid)]
+                                cur_r_bag.sort(key=lambda x: (x[0], x[1]))
+                                tau_bags[k][q] = cur_r_bag[:2]
+
+                                best_bags[q] = existing_bag + [(foot_arr, k, p_crowd)]
+                                best_bags[q].sort(key=lambda x: (x[0], x[2]))
+                                best_bags[q] = best_bags[q][:3]
+                                newly_walked.add(q)
+
+                                if q in dest_stop_map:
+                                    d_dist, d_walk_mins = dest_stop_map[q]
+                                    total_arr = foot_arr + d_walk_mins
+                                    if total_arr <= best_target_arrival + 35.0:
+                                        if total_arr < best_target_arrival:
+                                            best_target_arrival = total_arr
+                                        full_chain = self._reconstruct_chain_by_node(step_nodes, nid)
+                                        if full_chain:
+                                            opt = self._format_candidate_option(
+                                                full_chain, q, d_dist, d_walk_mins,
+                                                orig_name, dest_name,
+                                                (orig_lat, orig_lng), (dest_lat, dest_lng),
+                                                base_mins, hour, raptor_round=k
+                                            )
+                                            if opt:
+                                                candidate_options.append(opt)
 
                 marked_stops.update(newly_walked)
 
-        # Deduplicate options by summary route (keeping best variant per route sequence)
-        # Apply a light 5-min generalized inconvenience penalty per transfer when ranking 'fastest'
-        # so commuters aren't routed onto 3-transfer chains just to shave ~1-3 minutes off a direct bus.
-        candidate_options.sort(key=lambda x: (
-            x["total_duration_mins"] + (5.0 * x["transfers_count"]),
-            x["transfers_count"],
-            x["total_walk_km"]
-        ))
+        # Deduplicate options by summary route keeping best variant according to preference
+        if preference in ("balanced", "least_crowded"):
+            candidate_options.sort(key=lambda x: (
+                x["crowd_score"],
+                x["total_duration_mins"] + (5.0 * x["transfers_count"]),
+                x["transfers_count"]
+            ))
+        elif preference == "least_walking":
+            candidate_options.sort(key=lambda x: (x["total_walk_km"], x["total_duration_mins"], x["transfers_count"]))
+        elif preference == "fewer_transfers":
+            candidate_options.sort(key=lambda x: (x["transfers_count"], x["total_duration_mins"], x["total_walk_km"]))
+        else:
+            candidate_options.sort(key=lambda x: (
+                x["total_duration_mins"] + (5.0 * x["transfers_count"]),
+                x["transfers_count"],
+                x["total_walk_km"]
+            ))
+
         unique_options = []
         seen_routes = set()
         for opt in candidate_options:
@@ -679,23 +857,15 @@ class RaptorRouter:
                 seen_routes.add(opt["summary_route"])
                 unique_options.append(opt)
 
-        if preference == "least_walking":
-            unique_options.sort(key=lambda x: (x["total_walk_km"], x["total_duration_mins"], x["transfers_count"]))
-        elif preference == "fewer_transfers":
-            unique_options.sort(key=lambda x: (x["transfers_count"], x["total_duration_mins"], x["total_walk_km"]))
-        else:
-            unique_options.sort(key=lambda x: (
-                x["total_duration_mins"] + (5.0 * x["transfers_count"]),
-                x["transfers_count"],
-                x["total_walk_km"]
-            ))
-
         top_options = unique_options[:max_options]
+        raptor_ms = round((time.perf_counter() - t_raptor_start) * 1000.0, 2)
 
         meta = {
             "routing_algorithm": "RAPTOR",
             "max_transfers": max_transfers,
             "rounds_executed": rounds_executed,
-            "footpath_links_count": sum(len(v) for v in self.footpaths.values()) // 2
+            "footpath_links_count": sum(len(v) for v in self.footpaths.values()) // 2,
+            "raptor_solve_ms": raptor_ms,
+            "dijkstra_baseline": dijkstra_meta
         }
         return top_options, meta

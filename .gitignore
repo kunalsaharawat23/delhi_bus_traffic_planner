@@ -18,8 +18,9 @@ __pycache__/
 .pytest_cache/
 .mypy_cache/
 
-# --- OSRM route cache (auto-generated JSON files) ---
-backend/osrm_cache/*.json
+# --- OSRM route cache ---
+# Cached road polylines (~1.2 MB) are committed for immediate offline rendering;
+# only Python bytecode and raw >100MB datasets are excluded above.
 
 # --- Virtual environments ---
 venv/

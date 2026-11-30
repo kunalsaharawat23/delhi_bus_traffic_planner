@@ -136,10 +136,13 @@ class DelhiTrafficModel:
             fleet_raw = json.load(f)
             self.fleet = fleet_raw.get("vehicles", [])
 
-        # assign dictionaries
+        # assign dictionaries loaded from GPS & ONDC ETL pipeline
         self.corridors = self.model_data.get("corridors", {})
         self.grid = self.model_data.get("grid", {})
         self.hourly_network = self.model_data.get("hourly_network_profile", {})
+        self.ticketing_profile = self.model_data.get("ticketing_profile", {})
+        self.hourly_ridership = self.ticketing_profile.get("hourly_ridership", {})
+        self.route_ridership = self.ticketing_profile.get("route_ridership", {})
 
         # 3. load nearby amenities (hospitals, metro, police, cafes)
         if os.path.exists(AMENITIES_PATH):
@@ -168,39 +171,89 @@ class DelhiTrafficModel:
                 return 9
         return 9
 
-    # calculate bus speed for a road at a given hour
+    def get_hourly_demand_profile(self, hour=9):
+        """Returns ONDC ticketing demand metrics for the requested hour (from 2.56M ticket rows)."""
+        h_str = str(hour % 24)
+        if h_str in self.hourly_ridership:
+            return self.hourly_ridership[h_str]
+        # Safe fallback only if ticketing_profile JSON section wasn't generated yet
+        h_int = hour % 24
+        ratio = 0.90 if (8 <= h_int <= 10 or 18 <= h_int <= 20) else (0.25 if 12 <= h_int <= 16 else 0.15)
+        return {
+            "hour": h_int,
+            "transactions": 0,
+            "passengers": 0,
+            "demand_ratio": ratio,
+            "empirical_dwell_mins": round(0.24 + 0.31 * ratio, 3),
+            "crowd_level": "High" if ratio >= 0.50 else ("Moderate" if ratio >= 0.20 else "Low")
+        }
+
+    def get_route_crowd(self, hour=9, route_id=None):
+        """
+        Returns (crowd_label, crowd_score_0_to_1) grounded in ONDC hourly & per-route ridership.
+        Higher score = more crowded bus (used in RAPTOR multi-criteria Pareto bags).
+        """
+        h_prof = self.get_hourly_demand_profile(hour)
+        demand_ratio = float(h_prof.get("demand_ratio", 0.5))
+
+        route_load = 0.45
+        if route_id:
+            clean_id = str(route_id).replace("_rev", "")
+            r_info = self.route_ridership.get(clean_id)
+            if r_info:
+                route_load = float(r_info.get("load_ratio", 0.45))
+
+        crowd_score = round(min(1.0, max(0.05, 0.70 * demand_ratio + 0.30 * route_load)), 3)
+        if crowd_score >= 0.55:
+            label = "High"
+        elif crowd_score >= 0.28:
+            label = "Moderate"
+        else:
+            label = "Low"
+        return label, crowd_score
+
+    def get_stop_dwell_mins(self, hour=9, route_id=None):
+        """Returns passenger-weighted stop boarding dwell time from ONDC e-ticketing profiles."""
+        h_prof = self.get_hourly_demand_profile(hour)
+        base_dwell = float(h_prof.get("empirical_dwell_mins", 0.35))
+        if route_id:
+            clean_id = str(route_id).replace("_rev", "")
+            r_info = self.route_ridership.get(clean_id)
+            if r_info:
+                load_ratio = float(r_info.get("load_ratio", 0.4))
+                return round(base_dwell * (0.85 + 0.30 * load_ratio), 3)
+        return round(base_dwell, 3)
+
+    # calculate bus speed for a road at a given hour using empirical GPS + ONDC profiles
     def get_corridor_speed(self, corridor_id, hour=9, apply_live=True):
         hour_int = hour % 24
+        hour_str = str(hour_int)
         c_info = self.corridors.get(corridor_id)
         free_flow = c_info.get("free_flow_speed", 42.0) if c_info else 40.0
 
-        # different speed based on morning/evening rush hours
-        if 8 <= hour_int <= 11:
-            # morning peak: lots of traffic
-            peak_factor = 0.33 if hour_int in [9, 10] else 0.37
-            base_speed = free_flow * peak_factor
-        elif 17 <= hour_int <= 20:
-            # evening peak: office return crowd
-            peak_factor = 0.32 if hour_int in [18, 19] else 0.36
-            base_speed = free_flow * peak_factor
-        elif 12 <= hour_int <= 16:
-            # afternoon normal traffic
-            base_speed = free_flow * 0.72
-        elif 21 <= hour_int or hour_int <= 6:
-            # night time: empty roads, buses run fast
-            base_speed = free_flow * 0.82
-        else:
-            # early morning transition
-            base_speed = free_flow * 0.55
+        # 1. Read empirical GPS speed directly from delhi_traffic_model.json hourly_profiles
+        hourly_profiles = c_info.get("hourly_profiles", {}) if c_info else {}
+        emp_profile = hourly_profiles.get(hour_str, {})
+        emp_gps_speed = emp_profile.get("mean_speed_kmh") or emp_profile.get("median_speed_kmh")
+        if emp_gps_speed is None:
+            emp_gps_speed = self.hourly_network.get(hour_str, {}).get("mean_speed_kmh", 14.0)
 
-        # special road conditions in delhi
-        if corridor_id in ["central_delhi", "najafgarh_road", "aurobindo_marg"]:
-            base_speed = base_speed * 0.90  # narrow roads and traffic signals
-        elif corridor_id in ["nh48_airport_corridor", "outer_ring_road"]:
-            base_speed = base_speed * 1.10  # wide highway roads
+        # 2. Integrate ONDC hourly passenger/congestion intensity (2.56M tickets)
+        # During rush hours (demand_ratio -> 1.0), road speed approaches raw GPS congestion speed (emp_gps_speed).
+        # During off-peak/night clearance (demand_ratio -> 0.0), arterial speed recovers proportionally toward free_flow * 0.72.
+        h_demand = self.get_hourly_demand_profile(hour_int)
+        demand_ratio = float(h_demand.get("demand_ratio", 0.5))
+        clear_arterial_speed = free_flow * 0.72
 
-        # clamp speed between 9 km/h minimum and free flow maximum
-        corridor_speed = max(9.0, min(free_flow, base_speed))
+        # De-biased speed removes terminal curb-creep double counting (since explicit stop dwell
+        # is added per stop by RAPTOR) and recovers off-peak arterial flow from ONDC demand_ratio.
+        # Peak (demand_ratio=1.0) -> 0.78 * emp_gps_speed + 0.22 * clear_arterial_speed
+        # Off-Peak (demand_ratio=0.20) -> 0.29 * emp_gps_speed + 0.71 * clear_arterial_speed
+        congestion_weight = min(0.78, max(0.08, 0.15 + 0.63 * demand_ratio))
+        base_speed = (congestion_weight * float(emp_gps_speed)) + ((1.0 - congestion_weight) * clear_arterial_speed)
+
+        # clamp speed between 8.5 km/h minimum and free flow maximum
+        corridor_speed = max(8.5, min(free_flow, base_speed))
 
         # check if live modifier is set
         if apply_live and corridor_id in self.live_speed_modifiers:
@@ -250,6 +303,8 @@ class DelhiTrafficModel:
             "corridor_id": corridor_id,
             "name": c_info.get("name", "Delhi Transit Corridor") if c_info else "Delhi Corridor",
             "speed_kmh": round(corridor_speed, 1),
+            "empirical_gps_speed_kmh": round(float(emp_gps_speed), 1),
+            "ondc_demand_ratio": demand_ratio,
             "free_flow_speed": free_flow,
             "statutory_bus_speed_limit_kmh": bus_limit,
             "statutory_cars_speed_limit_kmh": car_limit,
@@ -278,15 +333,24 @@ class DelhiTrafficModel:
         net_h = self.hourly_network.get(hour_str, {})
         return net_h.get("median_speed_kmh", 16.5)
 
-    # calculate time taken to travel a segment: time = distance / speed
+    # calculate time taken to travel a segment blending empirical corridor speed with 1km spatial GPS grid
     def calculate_segment_time(self, distance_km, corridor_id=None, lat=None, lng=None, hour=9):
+        hour_str = str(hour % 24)
         if corridor_id:
             c_metrics = self.get_corridor_speed(corridor_id, hour)
             speed = c_metrics["speed_kmh"]
+            # Blend local 1.1km spatial grid cell telemetry when coordinates match a populated cell
+            if lat is not None and lng is not None:
+                key = f"{round(lat, 2)}_{round(lng, 2)}"
+                if key in self.grid:
+                    cell_speed = self.get_spatial_speed(lat, lng, hour)
+                    net_med = self.hourly_network.get(hour_str, {}).get("median_speed_kmh", 11.5)
+                    spatial_ratio = max(0.80, min(1.25, float(cell_speed) / max(float(net_med), 6.0)))
+                    speed = speed * (0.80 + 0.20 * spatial_ratio)
         elif lat is not None and lng is not None:
             speed = self.get_spatial_speed(lat, lng, hour)
         else:
-            speed = self.hourly_network.get(str(hour), {}).get("median_speed_kmh", 16.0)
+            speed = self.hourly_network.get(hour_str, {}).get("median_speed_kmh", 16.0)
 
         # minimum speed is 6 km/h (heavy traffic crawl)
         speed = max(6.0, speed)

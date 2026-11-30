@@ -11,40 +11,42 @@ This system demonstrates that a city's public bus fleet alone can serve as a **s
 1. **Public Fleet as an Open Traffic Grid**:
    - Aggregates telemetry from 6,264+ DTC buses traversing Delhi's road network continuously.
    - Computes commercial velocities and congestion indices across **12 primary traffic corridors** and **1,004 spatial cells** (~1.1 km resolution).
-2. **Anti-False Jam Filter (Dwell-Time De-biasing)**:
-   - Integrates 2.56M ONDC e-ticketing records to isolate passenger boarding dwell time at stops from actual road congestion delays.
+2. **Anti-False Jam Filter (Dwell-Time De-biasing via 2.56M ONDC Tickets)**:
+   - Streams all **2,559,899 ONDC e-ticketing records** (`October-Delhi.csv`) into `delhi_traffic_model.json` (`ticketing_profile`) to compute passenger-weighted boarding dwell times (`0.24–0.55 min/stop`), per-route crowd loads, and de-bias GPS curb creep from arterial cruising velocity.
+   - Executed chronological holdout validation (**Oct 01–24 train vs Oct 25–31 test** across `168` hourly buckets): **$R^2 = 0.887$**, **$\text{MAE} = 717.7\text{ pax/hr}$**.
 3. **Google Maps Benchmark Parity**:
-   - Built-in validation suite comparing model predictions against Google Maps Transit API and ground truth across 10 canonical Delhi origin-destination corridors.
-   - **87.2% overall model accuracy** with an **$R^2$ correlation of 0.8204** ($R = 0.906$).
-4. **Time-of-Day Traffic Multipliers**:
-   - Dynamic simulation engine supporting live real-time conditions, Morning Peak (08:30–11:00 AM), Midday Off-Peak (01:00–04:00 PM), Evening Rush (05:30–08:30 PM), and Late Night (10:00 PM+).
+   - Built-in validation suite (`backend/benchmark.py`) evaluating RAPTOR + empirical GPS/ONDC speeds against Google Maps Transit references across 10 canonical Delhi corridors.
+   - **87.6% overall model accuracy** with an **$R^2$ correlation of 0.7052** ($R = 0.840$).
+4. **Multi-Criteria RAPTOR + Dijkstra Baseline + OSRM Road Geometry**:
+   - Round-based RAPTOR (`backend/raptor.py`) supporting up to $K=3$ transfers (`48` directional routes, `50/50` connected stops with `0` orphan stops, `6` precomputed walking footpaths $\le 1.5\text{ km}$), multi-label `(arrival_time, transfers, crowd_score)` Pareto bags, live Dijkstra baseline timing, HTTP 400 input validation, and `69` offline-ready cached OSRM road polylines + vendored Leaflet 1.9.4.
 5. **Production-Ready Web App & REST API**:
-   - FastAPI backend serving `/api/directions`, `/api/traffic`, `/api/vehicles`, and `/api/benchmark`.
-   - Responsive Leaflet web application with live bus fleet visualization, traffic congestion overlays, and step-by-step turn-by-turn itineraries.
+   - FastAPI backend serving `/api/directions`, `/api/traffic`, `/api/vehicles`, `/api/stops`, `/api/routes`, `/api/amenities`, `/api/speed-limits`, `/api/benchmark`, and `/api/health`.
+   - Responsive offline-ready Leaflet web application with Google Maps tiles, live bus fleet visualization, traffic congestion overlays, and step-by-step turn-by-turn itineraries.
 
 ---
 
 ## 📊 Google Maps Benchmark & Validation
 
-Evaluated across 10 diverse origin-destination transit pairs across Delhi:
+Evaluated live via `backend/benchmark.py` across 10 diverse origin-destination transit pairs in Delhi (09:00 Peak & 14:00 Off-Peak):
 
 | Origin ➔ Destination | Corridor | Dist (km) | Peak Model | Google Maps (Peak) | Match % | Off-Peak Model | Google Maps (Off-Peak) | Match % |
 |---|---|---|---|---|---|---|---|---|
-| **Kashmere Gate ISBT ➔ Nehru Place** | Inner Ring Road | 22.5 km | 85.2 min | 108.0 min | **78.9%** | 68.8 min | 60.0 min | **85.3%** |
-| **Connaught Place ➔ Dwarka Mor** | West Spine (Najafgarh Rd) | 23.0 km | 87.7 min | 105.0 min | **83.5%** | 62.1 min | 65.0 min | **95.5%** |
-| **AIIMS ➔ Anand Vihar ISBT** | Vikas Marg & Ring Road | 18.5 km | 102.6 min | 88.0 min | **83.4%** | 71.6 min | 50.0 min | **70.8%** |
-| **Hauz Khas ➔ Rohini West** | Outer Ring Road Diagonal | 27.0 km | 135.5 min | 128.0 min | **94.1%** | 94.3 min | 75.0 min | **74.3%** |
-| **Dhaula Kuan ➔ Mayur Vihar Phase 1** | Ring Road East-West | 20.0 km | 83.5 min | 95.0 min | **87.9%** | 59.2 min | 52.0 min | **86.2%** |
-| **Karol Bagh ➔ Noida Sector 16 Border** | Central & Vikas Marg | 21.0 km | 101.6 min | 100.0 min | **98.4%** | 71.4 min | 56.0 min | **72.5%** |
-| **Badarpur Border ➔ Dhaula Kuan** | South Ring (Route 511A) | 24.5 km | 90.7 min | 112.0 min | **81.0%** | 61.4 min | 66.0 min | **93.0%** |
-| **Punjabi Bagh ➔ Anand Vihar ISBT** | Route 85 Transverse | 22.0 km | 103.1 min | 98.0 min | **94.8%** | 69.9 min | 55.0 min | **72.9%** |
-| **Mehrauli ➔ Old Delhi Railway Station** | Aurobindo Marg (Route 502)| 20.5 km | 111.9 min | 99.0 min | **87.0%** | 75.7 min | 56.0 min | **64.8%** |
-| **Saket ➔ Kashmere Gate ISBT** | South-North Radial | 22.0 km | 99.9 min | 106.0 min | **94.2%** | 70.1 min | 62.0 min | **86.9%** |
+| **Kashmere Gate ISBT ➔ Nehru Place** | Inner Ring Road | 22.5 km | 71.3 min | 108.0 min | **66.0%** | 47.5 min | 60.0 min | **79.2%** |
+| **Connaught Place ➔ Dwarka Mor** | West Spine (Najafgarh Rd) | 23.0 km | 103.8 min | 105.0 min | **98.9%** | 64.5 min | 65.0 min | **99.2%** |
+| **AIIMS ➔ Anand Vihar ISBT** | Vikas Marg & Ring Road | 18.5 km | 85.3 min | 88.0 min | **96.9%** | 55.3 min | 50.0 min | **89.4%** |
+| **Hauz Khas ➔ Rohini West** | Outer Ring Road Diagonal | 27.0 km | 155.7 min | 128.0 min | **78.4%** | 96.4 min | 75.0 min | **71.5%** |
+| **Dhaula Kuan ➔ Mayur Vihar Phase 1** | Ring Road East-West | 20.0 km | 87.4 min | 95.0 min | **92.0%** | 56.3 min | 52.0 min | **91.7%** |
+| **Karol Bagh ➔ Noida Sector 16 Border** | Central & Vikas Marg | 21.0 km | 98.3 min | 100.0 min | **98.3%** | 68.0 min | 56.0 min | **78.6%** |
+| **Badarpur Border ➔ Dhaula Kuan** | South Ring (Route 511A) | 24.5 km | 96.5 min | 112.0 min | **86.2%** | 59.6 min | 66.0 min | **90.3%** |
+| **Punjabi Bagh ➔ Anand Vihar ISBT** | Route 85 Transverse | 22.0 km | 101.7 min | 98.0 min | **96.2%** | 67.8 min | 55.0 min | **76.7%** |
+| **Mehrauli ➔ Old Delhi Railway Station** | Aurobindo Marg (Route 502)| 20.5 km | 101.5 min | 99.0 min | **97.5%** | 64.4 min | 56.0 min | **85.0%** |
+| **Saket ➔ Kashmere Gate ISBT** | South-North Radial | 22.0 km | 90.1 min | 106.0 min | **85.0%** | 58.6 min | 62.0 min | **94.5%** |
 
-* **Overall Accuracy Score**: **87.2%**
-* **$R^2$ Correlation Score**: **0.8204** ($R = 0.906$)
-* **Mean Absolute Percentage Error (Off-Peak)**: **10.43%**
-* **Mean Absolute Percentage Error (Peak)**: **15.11%**
+* **Overall Model Accuracy Score**: **87.6%**
+* **$R^2$ Correlation Score**: **0.7052** ($R = 0.840$)
+* **Mean Absolute Percentage Error (Peak)**: **10.46%**
+* **Mean Absolute Percentage Error (Off-Peak)**: **14.39%**
+* **ONDC Ridership Chronological Holdout (Oct 01–24 vs 25–31)**: **$R^2 = 0.887$**, **$\text{MAE} = 717.7\text{ pax/hr}$**
 
 ---
 

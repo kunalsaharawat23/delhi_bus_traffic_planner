@@ -238,45 +238,58 @@ class TransitRouter:
         return candidates[:max_results]
 
     def resolve_location(self, loc_input):
-        # accepts dict with lat/lng, stop id string, stop name, or "lat,lng" string
+        # accepts dict with lat/lng, stop id string, stop name, curated landmark, or Delhi "lat,lng"
         if isinstance(loc_input, dict):
             lat = float(loc_input["lat"])
             lng = float(loc_input["lng"])
+            if not (28.20 <= lat <= 29.10 and 76.65 <= lng <= 77.65):
+                raise ValueError(f"Coordinates ({lat}, {lng}) are outside Delhi NCR service bounds.")
             name = loc_input.get("name", f"Location ({lat:.3f}, {lng:.3f})")
             return lat, lng, name, None
 
         if isinstance(loc_input, str):
             loc_str = loc_input.strip()
+            if not loc_str:
+                raise ValueError("Location cannot be empty. Provide a Delhi stop, landmark, or 'lat,lng'.")
+
             # exact stop id match
             if loc_str in self.stops:
                 s = self.stops[loc_str]
                 return s["lat"], s["lng"], s["name"], loc_str
 
-            # fuzzy name match
+            # fuzzy name match (case-insensitive substring or stop id token)
             loc_lower = loc_str.lower()
-            for sid, s in self.stops.items():
-                if loc_lower in s["name"].lower() or sid in loc_lower:
-                    return s["lat"], s["lng"], s["name"], sid
+            if len(loc_lower) >= 3:
+                for sid, s in self.stops.items():
+                    if loc_lower in s["name"].lower() or sid in loc_lower:
+                        return s["lat"], s["lng"], s["name"], sid
 
             # coordinate string like "28.6139, 77.2090"
             if ',' in loc_str:
                 try:
                     parts = loc_str.split(',')
-                    lat = float(parts[0].strip())
-                    lng = float(parts[1].strip())
-                    return lat, lng, f"Point ({lat:.3f}, {lng:.3f})", None
-                except ValueError:
-                    pass
+                    if len(parts) == 2:
+                        lat = float(parts[0].strip())
+                        lng = float(parts[1].strip())
+                        if not (28.20 <= lat <= 29.10 and 76.65 <= lng <= 77.65):
+                            raise ValueError(
+                                f"Coordinates ({lat}, {lng}) are outside Delhi NCR coverage (28.20-29.10 N, 76.65-77.65 E)."
+                            )
+                        return lat, lng, f"Point ({lat:.3f}, {lng:.3f})", None
+                except ValueError as ve:
+                    if "outside Delhi" in str(ve):
+                        raise
 
             # landmark / POI match against curated Delhi amenities
-            for cat_items in traffic_engine.amenities.values():
-                for item in cat_items:
-                    if loc_lower in item.get("name", "").lower():
-                        return item["lat"], item["lng"], item["name"], None
+            if len(loc_lower) >= 3:
+                for cat_items in traffic_engine.amenities.values():
+                    for item in cat_items:
+                        if loc_lower in item.get("name", "").lower():
+                            return item["lat"], item["lng"], item["name"], None
 
-        # default to CP if nothing matched
-        cp = self.stops["connaught_place"]
-        return cp["lat"], cp["lng"], cp["name"], "connaught_place"
+        raise ValueError(
+            f"Unrecognized location: '{loc_input}'. Enter a valid Delhi transit stop, curated landmark, or Delhi NCR 'lat,lng'."
+        )
 
     def plan_journey(
         self,
@@ -405,6 +418,8 @@ class TransitRouter:
             "max_transfers": raptor_meta["max_transfers"],
             "raptor_rounds_executed": raptor_meta["rounds_executed"],
             "footpath_links_count": raptor_meta["footpath_links_count"],
+            "raptor_solve_ms": raptor_meta.get("raptor_solve_ms"),
+            "dijkstra_baseline": raptor_meta.get("dijkstra_baseline"),
             "options_count": len(top_options),
             "options": top_options
         }

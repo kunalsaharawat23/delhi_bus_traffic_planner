@@ -259,13 +259,6 @@ function bindEvents() {
     });
   }
 
-  var badgeApiHealth = document.getElementById("badge-api-health");
-  if (badgeApiHealth) {
-    badgeApiHealth.addEventListener("click", function () {
-      openBenchmarkModal();
-    });
-  }
-
   var btnRerunBench = document.getElementById("btn-rerun-api-bench");
   if (btnRerunBench) {
     btnRerunBench.addEventListener("click", function () {
@@ -586,28 +579,9 @@ async function fetchInitialData() {
   }
 }
 
-// update the top header statistics badges
+// update the top header statistics badges (no-op if optional indicators are hidden)
 function updateTopBarStats(trafficJson) {
-  var speedEl = document.getElementById("stat-network-speed");
-  if (speedEl) {
-    speedEl.innerText = trafficJson.citywide_average_bus_speed_kmh + " km/h";
-  }
-
-  var statusEl = document.getElementById("stat-congestion-status");
-  if (statusEl) {
-    statusEl.innerText = trafficJson.overall_status;
-  }
-
-  var congBadge = document.getElementById("badge-congestion");
-  if (congBadge) {
-    if (trafficJson.citywide_congestion_index > 0.6) {
-      congBadge.style.borderColor = "var(--accent-danger)";
-    } else if (trafficJson.citywide_congestion_index > 0.35) {
-      congBadge.style.borderColor = "var(--accent-warning)";
-    } else {
-      congBadge.style.borderColor = "var(--accent-success)";
-    }
-  }
+  state.latestTrafficStats = trafficJson;
 }
 
 // initialize live clock according to GMT+5:30 (Indian Standard Time)
@@ -909,6 +883,16 @@ async function planJourney() {
     var data = await res.json();
 
     loadingEl.style.display = "none";
+
+    if (!res.ok) {
+      var errDetail = (data && data.detail) ? data.detail : ("Server returned HTTP " + res.status);
+      listEl.innerHTML =
+        '<div style="padding: 20px; background: #fef2f2; border: 1px solid #fecaca; border-radius: 10px; color: #991b1b; font-size: 13px;">' +
+          '<strong>Invalid Origin or Destination</strong><br>' +
+          '<span style="display:block; margin-top:6px;">' + errDetail + '</span>' +
+        '</div>';
+      return;
+    }
 
     // check if routes were found
     if (!data.options || data.options.length === 0) {
@@ -1298,10 +1282,10 @@ function renderJourneyOptions(options, originInfo, destInfo) {
 
       '<div class="gmaps-comparison-pill">' +
         '<div>' +
-          '<span>Google Maps Transit: <strong>' + Math.round(opt.google_maps_comparison.google_maps_time_mins) + ' min</strong></span>' +
-          '<span style="margin-left: 6px; color: var(--text-muted);">(Δ ' + opt.google_maps_comparison.difference_mins + 'm)</span>' +
+          '<span>Free-Flow Baseline: <strong>' + Math.round(opt.google_maps_comparison.google_maps_time_mins) + ' min</strong></span>' +
+          '<span style="margin-left: 6px; color: var(--text-muted);">(+' + opt.google_maps_comparison.difference_mins + 'm traffic)</span>' +
         '</div>' +
-        '<span class="pill-match">' + opt.google_maps_comparison.accuracy_match_pct + '% Match</span>' +
+        '<span class="pill-match">' + opt.google_maps_comparison.accuracy_match_pct + '% Flow</span>' +
       '</div>' +
 
       '<div class="gmaps-action-bar">' +
@@ -1611,19 +1595,6 @@ async function runLiveApiDiagnostics(updateModalTable) {
 
   var healthPct = Math.round((passed / results.length) * 100);
   var avgMs = Math.max(1, Math.round(totalMs / results.length));
-
-  // Update top heading bar live indicators
-  var headerApiEl = document.getElementById("stat-api-perfection");
-  var headerApiBadge = document.getElementById("badge-api-health");
-  if (headerApiEl) {
-    if (passed === results.length) {
-      headerApiEl.innerText = healthPct + "% Optimal (" + avgMs + "ms)";
-      if (headerApiBadge) headerApiBadge.classList.remove("warn");
-    } else {
-      headerApiEl.innerText = passed + "/" + results.length + " Active (" + healthPct + "%)";
-      if (headerApiBadge) headerApiBadge.classList.add("warn");
-    }
-  }
 
   var headerBmPill = document.getElementById("header-bm-pill");
   if (headerBmPill && benchData) {
